@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dongle BLE test</title>
+<style>
+ body{margin:0;background:#111;color:#ddd;font-family:system-ui,sans-serif;font-size:15px}
+ main{max-width:640px;margin:0 auto;padding:10px}
+ h1{font-size:18px;margin:4px 0 8px}
+ .row{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0;align-items:center}
+ button{background:#333;color:#eee;border:0;border-radius:8px;padding:10px 12px;font-size:15px}
+ button:active{background:#555}
+ button.on{background:#2a6;color:#fff}
+ input,select{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:8px;font-size:15px}
+ input.small{width:70px}
+ #status{font-weight:600}
+ #screen{position:relative;width:100%;background:#1c2733;border:2px solid #456;border-radius:6px;
+         touch-action:none;user-select:none;-webkit-user-select:none}
+ #screen span{position:absolute;left:8px;top:6px;color:#789;font-size:13px;pointer-events:none}
+ #dot{position:absolute;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:#f63;display:none;pointer-events:none}
+ #log{background:#000;color:#9c9;font:12px ui-monospace,monospace;height:140px;overflow:auto;padding:6px;border-radius:6px;white-space:pre-wrap}
+ .warn{color:#fb4}
+ fieldset{border:1px solid #333;border-radius:8px;margin:8px 0;padding:6px 8px}
+ legend{color:#999;font-size:13px}
+</style></head>
+<body><main>
+<h1>Dongle BLE test</h1>
+<div id="nobt" class="warn" style="display:none">This browser has no Web Bluetooth. Use Chrome on Android or on a PC, or Bluefy on iPhone.</div>
+<div class="row">
+  <button id="connect">Connect</button>
+  <button id="disconnect">Disconnect</button>
+  <span id="status">Not connected</span>
+</div>
+
+<fieldset><legend>Screen: tap to act at that spot</legend>
+  <div class="row">
+    Tap does:
+    <select id="mode">
+      <option value="click">Left click</option>
+      <option value="right_click">Right click</option>
+      <option value="double_click">Double click</option>
+      <option value="move">Move only</option>
+      <option value="drag">Drag (press, slide, lift)</option>
+    </select>
+    Shape:
+    <select id="aspect">
+      <option value="16/9">16:9</option>
+      <option value="16/10">16:10</option>
+      <option value="3/2">3:2</option>
+      <option value="4/3">4:3</option>
+    </select>
+  </div>
+  <div id="screen"><span>PC screen</span><div id="dot"></div></div>
+</fieldset>
+
+<fieldset><legend>Exact spot (0 to 1)</legend>
+  <div class="row">
+    x <input id="x" class="small" type="number" step="0.01" min="0" max="1" value="0.5">
+    y <input id="y" class="small" type="number" step="0.01" min="0" max="1" value="0.5">
+    <button data-op="move">Move</button>
+    <button data-op="click">Click</button>
+    <button data-op="right_click">Right</button>
+    <button data-op="double_click">Double</button>
+  </div>
+</fieldset>
+
+<fieldset><legend>Scroll</legend>
+  <div class="row">
+    <button data-scroll="3">Up 3</button>
+    <button data-scroll="-3">Down 3</button>
+    <button data-scroll="10">Up 10</button>
+    <button data-scroll="-10">Down 10</button>
+  </div>
+</fieldset>
+
+<fieldset><legend>Keyboard</legend>
+  <div class="row">
+    <input id="text" placeholder="Text to type" style="flex:1">
+    <button id="type">Type</button>
+  </div>
+  <div class="row">
+    <button data-key="enter">Enter</button>
+    <button data-key="tab">Tab</button>
+    <button data-key="esc">Esc</button>
+    <button data-key="backspace">Backspace</button>
+    <button data-key="ctrl+a">Ctrl+A</button>
+    <button data-key="ctrl+c">Ctrl+C</button>
+    <button data-key="ctrl+v">Ctrl+V</button>
+    <button data-key="win">Win</button>
+  </div>
+  <div class="row">
+    <input id="combo" placeholder="Key or combo, e.g. alt+tab" style="flex:1">
+    <button id="sendKey">Press</button>
+  </div>
+</fieldset>
+
+<fieldset><legend>Raw JSON</legend>
+  <div class="row">
+    <input id="raw" style="flex:1" value='{"op":"ping"}'>
+    <button id="sendRaw">Send</button>
+  </div>
+</fieldset>
+
+<div id="log"></div>
+</main>
+<script>
+// Must match ble_commands.ino
+const SERVICE = '7b1e0001-5a3c-4d2e-9f10-3c2a1b0d0e01';
+const CMD     = '7b1e0002-5a3c-4d2e-9f10-3c2a1b0d0e01';
+const ACK     = '7b1e0003-5a3c-4d2e-9f10-3c2a1b0d0e01';
+const NAME_PREFIX = 'AI-Dongle';
+
+const $ = id => document.getElementById(id);
+let device = null, cmdChar = null, nextId = 1;
+let chain = Promise.resolve();      // one GATT write at a time
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+function log(s) {
+  const el = $('log');
+  el.textContent += new Date().toLocaleTimeString() + '  ' + s + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+function setStatus(s) { $('status').textContent = s; }
+
+if (!navigator.bluetooth) { $('nobt').style.display = 'block'; }
+
+$('connect').onclick = async () => {
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: NAME_PREFIX }],
+      optionalServices: [SERVICE]
+    });
+    device.addEventListener('gattserverdisconnected', () => {
+      cmdChar = null; setStatus('Disconnected'); log('disconnected');
+    });
+    setStatus('Connecting...');
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    cmdChar = await svc.getCharacteristic(CMD);
+    const ack = await svc.getCharacteristic(ACK);
+    await ack.startNotifications();
+    ack.addEventListener('characteristicvaluechanged', e => log('ack ' + dec.decode(e.target.value)));
+    setStatus('Connected to ' + device.name);
+    log('connected');
+  } catch (e) {
+    setStatus('Not connected'); log('connect failed: ' + e.message);
+  }
+};
+$('disconnect').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
+
+function send(cmd) {
+  if (!cmdChar) { log('not connected'); return; }
+  cmd.id = nextId++;
+  const json = JSON.stringify(cmd);
+  chain = chain.then(async () => {
+    try {
+      await cmdChar.writeValueWithResponse(enc.encode(json));
+      log('sent ' + json);
+    } catch (e) { log('send failed: ' + e.message); }
+  });
+}
+
+const r2 = v => Math.round(Math.min(1, Math.max(0, v)) * 1000) / 1000;
+
+// ---- Screen area ----
+const screen = $('screen'), dot = $('dot');
+function sizeScreen() {
+  const [w, h] = $('aspect').value.split('/').map(Number);
+  screen.style.height = (screen.clientWidth * h / w) + 'px';
+}
+$('aspect').onchange = sizeScreen;
+window.addEventListener('resize', sizeScreen);
+sizeScreen();
+
+function pos(e) {
+  const b = screen.getBoundingClientRect();
+  return { x: r2((e.clientX - b.left) / b.width), y: r2((e.clientY - b.top) / b.height),
+           px: e.clientX - b.left, py: e.clientY - b.top };
+}
+function showDot(p) { dot.style.display = 'block'; dot.style.left = p.px + 'px'; dot.style.top = p.py + 'px'; }
+
+let dragStart = null;
+screen.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const p = pos(e); showDot(p);
+  if ($('mode').value === 'drag') { dragStart = p; screen.setPointerCapture(e.pointerId); }
+});
+screen.addEventListener('pointermove', e => { if (dragStart) showDot(pos(e)); });
+screen.addEventListener('pointerup', e => {
+  e.preventDefault();
+  const p = pos(e), mode = $('mode').value;
+  if (mode === 'drag') {
+    if (dragStart) send({ op: 'drag', x: dragStart.x, y: dragStart.y, x2: p.x, y2: p.y });
+    dragStart = null;
+    return;
+  }
+  $('x').value = p.x; $('y').value = p.y;
+  send({ op: mode, x: p.x, y: p.y });
+});
+
+// ---- Buttons ----
+document.querySelectorAll('[data-op]').forEach(b => b.onclick = () =>
+  send({ op: b.dataset.op, x: r2(+$('x').value), y: r2(+$('y').value) }));
+document.querySelectorAll('[data-scroll]').forEach(b => b.onclick = () =>
+  send({ op: 'scroll', dy: +b.dataset.scroll }));
+document.querySelectorAll('[data-key]').forEach(b => b.onclick = () =>
+  send({ op: 'key', key: b.dataset.key }));
+$('sendKey').onclick = () => { const k = $('combo').value.trim(); if (k) send({ op: 'key', key: k }); };
+
+// Long text goes in pieces so each write stays small.
+$('type').onclick = () => {
+  const t = $('text').value;
+  for (let i = 0; i < t.length; i += 80) send({ op: 'type', text: t.slice(i, i + 80) });
+};
+$('sendRaw').onclick = () => {
+  try { send(JSON.parse($('raw').value)); } catch (e) { log('raw is not valid JSON'); }
+};
+</script>
+</body></html>
